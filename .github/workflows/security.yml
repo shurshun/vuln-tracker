@@ -50,6 +50,17 @@ jobs:
       - name: Build image
         run: docker build -t vuln-tracker:security-scan .
 
+      - name: Verify runtime as non-root
+        run: |
+          docker run --rm --entrypoint /bin/sh vuln-tracker:security-scan -ec '
+            test "$(id -u)" = 65534
+            test -w /tmp
+            vuln-tracker --help
+            trivy --version
+            trivy image --help >/dev/null
+            trivy sbom --help >/dev/null
+          '
+
       - name: Scan image
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
@@ -67,6 +78,49 @@ jobs:
         if: always()
         with:
           sarif_file: trivy-image.sarif
+
+  trivy-image-arm64:
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build image
+        run: docker build -t vuln-tracker:security-scan .
+
+      - name: Verify runtime as non-root
+        run: |
+          docker run --rm --entrypoint /bin/sh vuln-tracker:security-scan -ec '
+            test "$(id -u)" = 65534
+            test -w /tmp
+            vuln-tracker --help
+            trivy --version
+            trivy image --help >/dev/null
+            trivy sbom --help >/dev/null
+          '
+
+      - name: Scan image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: vuln-tracker:security-scan
+          scanners: vuln,secret
+          format: sarif
+          output: trivy-image.sarif
+          exit-code: '1'
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          limit-severities-for-sarif: true
+
+      - uses: github/codeql-action/upload-sarif@cdf488f595d80d6e07e03d4674febd5ab45fa938 # v4.37.9
+        if: always()
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image-arm64
 
   codeql:
     runs-on: ubuntu-latest
