@@ -1,0 +1,122 @@
+name: release-request
+
+on:
+  push:
+    branches: [master]
+    paths: ['.github/release-version']
+  pull_request:
+    paths: ['.github/release-version']
+
+permissions: {}
+
+concurrency:
+  group: release-request-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate release marker and package version
+        id: verify
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 .github/scripts/verify-release-version.py --request)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  wait-ci:
+    if: github.event_name == 'push'
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPOSITORY: ${{ github.repository }}
+      COMMIT: ${{ github.sha }}
+    steps:
+      - name: Wait for exact master commit CI
+        run: |
+          set -euo pipefail
+          for ATTEMPT in $(seq 1 120); do
+            RUNS=$(gh api --method GET "repos/$REPOSITORY/actions/runs" -f head_sha="$COMMIT" -f event=push -f branch=master -f per_page=100)
+            READY=true
+            for WORKFLOW in security.yml ci.yml; do
+              RUN=$(jq -c --arg path ".github/workflows/$WORKFLOW" '[.workflow_runs[] | select(.path == $path)] | sort_by(.id) | last // {}' <<< "$RUNS")
+              STATUS=$(jq -r '.status // "missing"' <<< "$RUN")
+              CONCLUSION=$(jq -r '.conclusion // "pending"' <<< "$RUN")
+              echo "$WORKFLOW: $STATUS / $CONCLUSION"
+              if [ "$STATUS" = completed ] && [ "$CONCLUSION" != success ]; then
+                echo "Refusing release after unsuccessful $WORKFLOW" >&2
+                exit 1
+              fi
+              if [ "$STATUS" != completed ]; then READY=false; fi
+            done
+            if [ "$READY" = true ]; then exit 0; fi
+            sleep 15
+          done
+          echo "CI did not become successful within the wait window" >&2
+          exit 1
+
+  publish:
+    if: github.event_name == 'push'
+    needs: [validate, wait-ci]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: write
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPOSITORY: ${{ github.repository }}
+      COMMIT: ${{ github.sha }}
+      VERSION: ${{ needs.validate.outputs.version }}
+    steps:
+      - name: Create exact release tag and dispatch CI
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          TAG="v$VERSION"
+
+          # The explicit marker is only actionable once the maintenance queue is clear.
+          OPEN=$(gh api --paginate --method GET "repos/$REPOSITORY/pulls" -f state=open -f per_page=100)
+          jq -es 'add | all(.[]; .user.login != "dependabot[bot]" and (.head.ref | startswith("maintenance/") | not))' <<< "$OPEN" >/dev/null
+          test "$(gh api "repos/$REPOSITORY/git/ref/heads/master" --jq .object.sha)" = "$COMMIT"
+
+          # Never overwrite a tag. A rerun after a successful dispatch is a no-op;
+          # a partial tag-only failure requires explicit recovery, not a duplicate release.
+          ERROR=$(mktemp)
+          trap 'rm -f "$ERROR"' EXIT
+          if EXISTING=$(gh api "repos/$REPOSITORY/git/ref/tags/$TAG" --jq .object.sha 2>"$ERROR"); then
+            test "$EXISTING" = "$COMMIT"
+            RUNS=$(gh api --method GET "repos/$REPOSITORY/actions/workflows/ci.yml/runs" -f head_sha="$COMMIT" -f per_page=100)
+            if jq -e --arg tag "$TAG" 'any(.workflow_runs[]; .head_branch == $tag)' <<< "$RUNS" >/dev/null; then
+              echo "Tag and release workflow run already exist"
+              exit 0
+            fi
+            echo "Tag exists but no matching release run was found; recover explicitly" >&2
+            exit 1
+          elif ! grep -Fq '(HTTP 404)' "$ERROR"; then
+            cat "$ERROR" >&2
+            exit 1
+          fi
+
+          LATEST=$(gh api "repos/$REPOSITORY/releases/latest" --jq .tag_name)
+          [[ "$LATEST" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          test "$LATEST" != "$TAG"
+          test "$(printf '%s\n' "$LATEST" "$TAG" | sort -V | tail -n 1)" = "$TAG"
+
+          gh api --method POST "repos/$REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$COMMIT"
+          test "$(gh api "repos/$REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)" = "$COMMIT"
+          # A tag created with GITHUB_TOKEN does not start a push workflow.
+          # workflow_dispatch is explicitly supported and dispatches the exact tag ref.
+          gh workflow run ci.yml --repo "$REPOSITORY" --ref "$TAG"

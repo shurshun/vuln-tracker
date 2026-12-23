@@ -1,6 +1,7 @@
 name: ci
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - master
@@ -29,6 +30,7 @@ jobs:
           require-checksums: true
           download-from-astral-mirror: false
           enable-cache: false
+      - run: python3 .github/scripts/verify-release-version.py
       - run: uv lock --check
       - run: uvx ruff@0.17.0 check .
 
