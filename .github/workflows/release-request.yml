@@ -3,9 +3,9 @@ name: release-request
 on:
   push:
     branches: [master]
-    paths: ['.github/release-version']
+    paths: ['.github/release-version', '.github/release-recovery']
   pull_request:
-    paths: ['.github/release-version']
+    paths: ['.github/release-version', '.github/release-recovery']
 
 permissions: {}
 
@@ -20,16 +20,53 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.verify.outputs.version }}
+      target: ${{ steps.verify.outputs.target }}
+      mode: ${{ steps.verify.outputs.mode }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Validate release marker and package version
         id: verify
+        env:
+          BEFORE: ${{ github.event.before || github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
           VERSION=$(python3 .github/scripts/verify-release-version.py --request)
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          CHANGED=$(git diff --name-only "$BEFORE" HEAD -- .github/release-version .github/release-recovery)
+          case "$CHANGED" in
+            .github/release-version)
+              MODE=normal
+              TARGET="$GITHUB_SHA"
+              ;;
+            .github/release-recovery)
+              MODE=recovery
+              read -r REQUESTED TARGET < .github/release-recovery
+              [[ "$TARGET" =~ ^[0-9a-f]{40}$ ]]
+              test "$REQUESTED" = "$VERSION"
+              printf '%s %s\n' "$VERSION" "$TARGET" | cmp - .github/release-recovery
+              test "$(git cat-file -t "refs/tags/v$VERSION")" = commit
+              test "$(git rev-parse "refs/tags/v$VERSION")" = "$TARGET"
+              git merge-base --is-ancestor "$TARGET" HEAD
+
+              # Verify the immutable target's marker, project and lock metadata
+              # without executing any code from the historical commit.
+              CHECKER="$PWD/.github/scripts/verify-release-version.py"
+              FIXTURE=$(mktemp -d)
+              trap 'rm -rf "$FIXTURE"' EXIT
+              mkdir -p "$FIXTURE/.github"
+              for FILE in pyproject.toml uv.lock .github/release-version; do
+                git show "$TARGET:$FILE" > "$FIXTURE/$FILE"
+              done
+              test "$(cd "$FIXTURE" && python3 "$CHECKER" --request)" = "$VERSION"
+              ;;
+            *)
+              echo "Expected exactly one explicit release or recovery marker change" >&2
+              exit 1
+              ;;
+          esac
+          printf 'version=%s\ntarget=%s\nmode=%s\n' "$VERSION" "$TARGET" "$MODE" >> "$GITHUB_OUTPUT"
 
   wait-ci:
     if: github.event_name == 'push'
@@ -41,25 +78,28 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       REPOSITORY: ${{ github.repository }}
-      COMMIT: ${{ github.sha }}
+      REQUEST_COMMIT: ${{ github.sha }}
+      TARGET_COMMIT: ${{ needs.validate.outputs.target }}
     steps:
-      - name: Wait for exact master commit CI
+      - name: Wait for exact master and target commit CI
         run: |
           set -euo pipefail
           for ATTEMPT in $(seq 1 120); do
-            RUNS=$(gh api --method GET "repos/$REPOSITORY/actions/runs" -f head_sha="$COMMIT" -f event=push -f branch=master -f per_page=100)
             READY=true
-            for WORKFLOW in security.yml ci.yml; do
-              RUN=$(jq -c --arg path ".github/workflows/$WORKFLOW" '[.workflow_runs[] | select(.path == $path)] | sort_by(.id) | last // {}' <<< "$RUNS")
-              STATUS=$(jq -r '.status // "missing"' <<< "$RUN")
-              CONCLUSION=$(jq -r '.conclusion // "pending"' <<< "$RUN")
-              echo "$WORKFLOW: $STATUS / $CONCLUSION"
-              if [ "$STATUS" = completed ] && [ "$CONCLUSION" != success ]; then
-                echo "Refusing release after unsuccessful $WORKFLOW" >&2
-                exit 1
-              fi
-              if [ "$STATUS" != completed ]; then READY=false; fi
-            done
+            while read -r COMMIT; do
+              RUNS=$(gh api --method GET "repos/$REPOSITORY/actions/runs" -f head_sha="$COMMIT" -f event=push -f branch=master -f per_page=100)
+              for WORKFLOW in security.yml ci.yml; do
+                RUN=$(jq -c --arg path ".github/workflows/$WORKFLOW" --arg sha "$COMMIT" '[.workflow_runs[] | select(.path == $path and .head_sha == $sha)] | sort_by(.id) | last // {}' <<< "$RUNS")
+                STATUS=$(jq -r '.status // "missing"' <<< "$RUN")
+                CONCLUSION=$(jq -r '.conclusion // "pending"' <<< "$RUN")
+                echo "$COMMIT $WORKFLOW: $STATUS / $CONCLUSION"
+                if [ "$STATUS" = completed ] && [ "$CONCLUSION" != success ]; then
+                  echo "Refusing release after unsuccessful $WORKFLOW" >&2
+                  exit 1
+                fi
+                if [ "$STATUS" != completed ]; then READY=false; fi
+              done
+            done < <(printf '%s\n' "$REQUEST_COMMIT" "$TARGET_COMMIT" | sort -u)
             if [ "$READY" = true ]; then exit 0; fi
             sleep 15
           done
@@ -70,7 +110,7 @@ jobs:
     if: github.event_name == 'push'
     needs: [validate, wait-ci]
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     permissions:
       contents: write
       actions: write
@@ -78,8 +118,10 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       REPOSITORY: ${{ github.repository }}
-      COMMIT: ${{ github.sha }}
+      REQUEST_COMMIT: ${{ github.sha }}
+      TARGET_COMMIT: ${{ needs.validate.outputs.target }}
       VERSION: ${{ needs.validate.outputs.version }}
+      MODE: ${{ needs.validate.outputs.mode }}
     steps:
       - name: Create exact release tag and dispatch CI
         run: |
@@ -88,26 +130,59 @@ jobs:
           TAG="v$VERSION"
 
           # The explicit marker is only actionable once the maintenance queue is clear.
-          OPEN=$(gh api --paginate --method GET "repos/$REPOSITORY/pulls" -f state=open -f per_page=100)
-          jq -es 'add | all(.[]; .user.login != "dependabot[bot]" and (.head.ref | startswith("maintenance/") | not))' <<< "$OPEN" >/dev/null
-          test "$(gh api "repos/$REPOSITORY/git/ref/heads/master" --jq .object.sha)" = "$COMMIT"
+          check_queue() {
+            local open
+            open=$(gh api --paginate --method GET "repos/$REPOSITORY/pulls" -f state=open -f per_page=100)
+            jq -es 'add | all(.[]; .user.login != "dependabot[bot]" and (.head.ref | startswith("maintenance/") | not))' <<< "$open" >/dev/null
+          }
+          check_queue
+          test "$(gh api "repos/$REPOSITORY/git/ref/heads/master" --jq .object.sha)" = "$REQUEST_COMMIT"
+          [[ "$TARGET_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$MODE" = normal || "$MODE" = recovery ]]
+          if [[ "$MODE" = normal ]]; then test "$TARGET_COMMIT" = "$REQUEST_COMMIT"; fi
 
-          # Never overwrite a tag. A rerun after a successful dispatch is a no-op;
-          # a partial tag-only failure requires explicit recovery, not a duplicate release.
           ERROR=$(mktemp)
           trap 'rm -f "$ERROR"' EXIT
+
+          # Return success when a workflow already targets the exact tag/commit.
+          matching_run() {
+            local runs
+            runs=$(gh api --paginate --method GET "repos/$REPOSITORY/actions/workflows/ci.yml/runs" -f head_sha="$TARGET_COMMIT" -f per_page=100) || return 2
+            jq -es --arg tag "$TAG" --arg sha "$TARGET_COMMIT" 'any(.[].workflow_runs[]; .head_branch == $tag and .head_sha == $sha)' <<< "$runs"
+          }
+
           if EXISTING=$(gh api "repos/$REPOSITORY/git/ref/tags/$TAG" --jq .object.sha 2>"$ERROR"); then
-            test "$EXISTING" = "$COMMIT"
-            RUNS=$(gh api --method GET "repos/$REPOSITORY/actions/workflows/ci.yml/runs" -f head_sha="$COMMIT" -f per_page=100)
-            if jq -e --arg tag "$TAG" 'any(.workflow_runs[]; .head_branch == $tag)' <<< "$RUNS" >/dev/null; then
-              echo "Tag and release workflow run already exist"
+            test "$EXISTING" = "$TARGET_COMMIT"
+            if matching_run; then
+              if [[ "$MODE" = recovery ]]; then
+                echo "Release run already exists; refusing duplicate recovery" >&2
+                exit 1
+              fi
+              echo "Tag and exact release workflow run already exist"
               exit 0
+            else
+              test "$?" = 1
             fi
-            echo "Tag exists but no matching release run was found; recover explicitly" >&2
-            exit 1
-          elif ! grep -Fq '(HTTP 404)' "$ERROR"; then
-            cat "$ERROR" >&2
-            exit 1
+            if [[ "$MODE" != recovery ]]; then
+              echo "Tag exists; an explicit recovery marker is required" >&2
+              exit 1
+            fi
+            if gh api "repos/$REPOSITORY/releases/tags/$TAG" > /dev/null 2>"$ERROR"; then
+              echo "Release already exists; refusing duplicate recovery" >&2
+              exit 1
+            elif ! grep -Fq '(HTTP 404)' "$ERROR"; then
+              cat "$ERROR" >&2
+              exit 1
+            fi
+          else
+            if ! grep -Fq '(HTTP 404)' "$ERROR"; then
+              cat "$ERROR" >&2
+              exit 1
+            fi
+            if [[ "$MODE" = recovery ]]; then
+              echo "Recovery requires the existing immutable tag" >&2
+              exit 1
+            fi
           fi
 
           LATEST=$(gh api "repos/$REPOSITORY/releases/latest" --jq .tag_name)
@@ -115,8 +190,50 @@ jobs:
           test "$LATEST" != "$TAG"
           test "$(printf '%s\n' "$LATEST" "$TAG" | sort -V | tail -n 1)" = "$TAG"
 
-          gh api --method POST "repos/$REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$COMMIT"
-          test "$(gh api "repos/$REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)" = "$COMMIT"
-          # A tag created with GITHUB_TOKEN does not start a push workflow.
-          # workflow_dispatch is explicitly supported and dispatches the exact tag ref.
-          gh workflow run ci.yml --repo "$REPOSITORY" --ref "$TAG"
+          if [[ "$MODE" = normal ]]; then
+            echo "Create immutable $TAG on $TARGET_COMMIT"
+            gh api --method POST "repos/$REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$TARGET_COMMIT"
+          fi
+
+          # GitHub's ref API may transiently return 404 immediately after creation.
+          # Retry only a missing ref; reject a conflicting target or any other error.
+          echo "Verify visibility of $TAG on $TARGET_COMMIT"
+          for ATTEMPT in $(seq 1 10); do
+            if ACTUAL=$(gh api "repos/$REPOSITORY/git/ref/tags/$TAG" --jq .object.sha 2>"$ERROR"); then
+              test "$ACTUAL" = "$TARGET_COMMIT"
+              break
+            elif ! grep -Fq '(HTTP 404)' "$ERROR"; then
+              cat "$ERROR" >&2
+              exit 1
+            fi
+            if [[ "$ATTEMPT" = 10 ]]; then
+              echo "Tag did not become visible; recover explicitly" >&2
+              exit 1
+            fi
+            sleep 3
+          done
+
+          # Recheck the queue, current master and duplicate runs immediately before dispatch.
+          check_queue
+          test "$(gh api "repos/$REPOSITORY/git/ref/heads/master" --jq .object.sha)" = "$REQUEST_COMMIT"
+          if matching_run; then
+            echo "Exact release workflow run already exists; refusing duplicate dispatch" >&2
+            exit 1
+          else
+            test "$?" = 1
+          fi
+          echo "Dispatch ci.yml at exact $TAG ($TARGET_COMMIT)"
+          gh api --method POST "repos/$REPOSITORY/actions/workflows/ci.yml/dispatches" -f ref="$TAG"
+          # A failed/ambiguous dispatch is never retried automatically. Verify that
+          # the accepted dispatch appears as the exact tag's workflow run.
+          for ATTEMPT in $(seq 1 20); do
+            if matching_run; then
+              echo "Verified release workflow run at $TAG ($TARGET_COMMIT)"
+              exit 0
+            else
+              test "$?" = 1
+            fi
+            sleep 3
+          done
+          echo "Dispatch accepted but no exact run appeared; investigate before recovery" >&2
+          exit 1
