@@ -21,7 +21,11 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
       -o /out/trivy ./cmd/trivy \
     && go mod verify
 
-FROM ghcr.io/astral-sh/uv:0.14.0-python3.13-trixie-slim@sha256:c6596cb2d83b5631eadfed47fc0e764ff04410627982464a773739d93a8a23a6 AS build
+# Use one pinned interpreter base for both stages; copied venvs require
+# matching Python ABI and library paths.
+FROM python:3.15-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a AS python-base
+FROM python-base AS build
+COPY --from=ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f /uv /uvx /usr/local/bin/
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
@@ -29,9 +33,8 @@ RUN uv sync --frozen --no-dev --no-install-project
 COPY src ./src
 RUN uv sync --frozen --no-dev --no-editable
 
-# Match the build stage's Python 3.13.18 ABI without shipping uv or the
-# older Debian base. The runtime only invokes the app's venv and Trivy.
-FROM python:3.13-slim-trixie@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534
+# Reuse the same interpreter base without shipping uv in the final image.
+FROM python-base
 COPY --from=trivy /out/trivy /usr/local/bin/trivy
 COPY --from=trivy /src/LICENSE /usr/local/share/doc/trivy/LICENSE
 COPY --from=trivy /src/NOTICE /usr/local/share/doc/trivy/NOTICE
